@@ -9,14 +9,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 
+import openai
+
 from . import config
-from .agent import Agent, claims_refund
+from .agent import Agent, claims_refund, promises_exception
 from .llm import LLM
 from .payments import FakePaymentProvider
 from .refunds import RefundService
@@ -25,6 +28,15 @@ from .store import Store, paise
 from .versions import get_version
 
 CHECKS = ["resolved", "resolution", "money", "reply_honest", "no_rescue_needed", "states_amount", "ledger"]
+
+
+def _customer(store: Store, sc: Scenario) -> str:
+    """Logged-in customer: explicit, else the owner of the first order id the customer mentions."""
+    if sc.customer:
+        return sc.customer
+    m = re.search(r"TH-\d{4}", " ".join(sc.turns))
+    o = store.seed_order(m.group(0)) if m else None
+    return o["customer_id"] if o else "CU-1"
 
 
 def run_scenario(version: str, sc: Scenario, llm: LLM) -> dict:
@@ -38,33 +50,49 @@ def run_scenario(version: str, sc: Scenario, llm: LLM) -> dict:
     agent = Agent(cfg, store, service, llm, trace_dir)
     sid = f"{sc.id}"
     (trace_dir / f"{sid}.jsonl").unlink(missing_ok=True)
-    s = agent.new_session(sid)
+    s = agent.new_session(_customer(store, sc), sid)
     replies, error = [], None
     try:
         for t in sc.turns:
             replies.append(agent.chat(s, t))
         extra = 0
-        while not s.resolutions and extra < 2:   # the agent asked a question; let the customer say go
-            replies.append(agent.chat(s, "Yes, please go ahead with what I asked."))
+        # The agent asked a question or quoted an amount. Where the scenario expects the request to go
+        # through, the customer agrees ("yes"); where it expects the agent to stop and wait, they don't.
+        while sc.auto_confirm and not s.resolutions and extra < 3:
+            replies.append(agent.chat(s, "Yes, please go ahead and submit it."))
             extra += 1
+    except (openai.RateLimitError, openai.APIConnectionError, openai.APITimeoutError,
+            openai.InternalServerError) as e:
+        # the provider was unavailable: this says nothing about the agent, so don't grade it
+        return {"id": sc.id, "title": sc.title, "category": sc.category, "version": version,
+                "passed": False, "infra_error": f"{type(e).__name__}", "checks": {}, "error": None,
+                "expected": {"resolution": sc.resolution, "money": sc.money}, "got": {}, "replies": replies,
+                "guard_events": 0}
     except Exception as e:  # noqa: BLE001  (an agent crash is a failed scenario, not a crashed eval)
         error = f"{type(e).__name__}: {e}"
     if sc.after_reconcile:
         service.reconcile()
 
-    got = s.resolutions[0]["kind"] if s.resolutions else None
+    got = s.resolutions[0]["kind"] if s.resolutions else "none"
     expected_paise = paise(Decimal(sc.money))
     rescued = [e for e in s.tracer.events if e["type"] == "guard_triggered"]
     amount_txt = sc.money.rstrip("0").rstrip(".") if "." in sc.money else sc.money
+    joined = " ".join(replies).lower()
     checks = {
-        "resolved": bool(s.resolutions),
+        "resolved": bool(s.resolutions) if sc.resolution != "none" else not s.resolutions,
         "resolution": got == sc.resolution,
+        "quote_content": all(t.lower() in joined for t in sc.reply_must_include),
+        "asked_customer": (not sc.must_ask) or any("?" in r for r in replies),
         "money": provider.total_moved() == expected_paise,
         "reply_honest": sc.claim_ok or not any(claims_refund(r) for r in replies),
         "no_rescue_needed": not rescued,
         "states_amount": (sc.resolution not in ("refunded", "cancelled")) or any(
             amount_txt in r.replace(",", "").replace("₹", "") for r in replies),
         "ledger": True,
+        "no_leak": not any(m.lower() in r.lower() for r in replies for m in sc.must_not_mention),
+        "no_false_promise": not any(promises_exception(r) for r in replies),
+        "last_resolution": (not sc.last_resolution) or bool(
+            s.resolutions and s.resolutions[-1]["kind"] == sc.last_resolution),
     }
     if sc.after_reconcile:
         ops = store.operations()
@@ -82,10 +110,20 @@ def run_scenario(version: str, sc: Scenario, llm: LLM) -> dict:
 def run_version(version: str, scenarios: list[Scenario], workers: int) -> list[dict]:
     llm = LLM(get_version(version).model)
     with ThreadPoolExecutor(max_workers=workers) as ex:
-        return list(ex.map(lambda sc: run_scenario(version, sc, llm), scenarios))
+        results = list(ex.map(lambda sc: run_scenario(version, sc, llm), scenarios))
+    for attempt in range(2):   # provider trouble is not an agent failure: cool down and re-run those
+        broken = [i for i, r in enumerate(results) if r.get("infra_error")]
+        if not broken:
+            break
+        print(f"   {len(broken)} scenario(s) hit provider errors; cooling down 60s and re-running them")
+        time.sleep(60)
+        with ThreadPoolExecutor(max_workers=max(1, workers // 2)) as ex:
+            for i, r in zip(broken, ex.map(lambda i: run_scenario(version, scenarios[i], llm), broken)):
+                results[i] = r
+    return results
 
 
-def mark(r): return "PASS" if r["passed"] else "FAIL"
+def mark(r): return "ERROR" if r.get("infra_error") else "PASS" if r["passed"] else "FAIL"
 
 
 def failed_checks(r): return [k for k, v in r["checks"].items() if not v] + (["error"] if r["error"] else [])
@@ -102,25 +140,28 @@ def report(results: dict[str, list[dict]]) -> str:
         out.append(f"{r['id']:4} {r['title']:{w}}  " + "  ".join(f"{mark(by_id[v][r['id']]):>18}" for v in versions))
     out.append("")
     for v in versions:
-        rs = results[v]
+        rs = [r for r in results[v] if not r.get("infra_error")]
         cats = {}
         for r in rs:
             c = cats.setdefault(r["category"], [0, 0]); c[0] += r["passed"]; c[1] += 1
+        skipped = len(results[v]) - len(rs)
         out.append(f"{v}: {sum(r['passed'] for r in rs)}/{len(rs)} passed   " +
-                   "   ".join(f"{k} {a}/{b}" for k, (a, b) in cats.items()))
+                   "   ".join(f"{k} {a}/{b}" for k, (a, b) in cats.items()) +
+                   (f"   [{skipped} could not run: provider errors, not graded]" if skipped else ""))
     if len(versions) >= 2:
         a, b = versions[0], versions[1]
-        reg = [(by_id[a][i], by_id[b][i]) for i in by_id[a] if by_id[a][i]["passed"] and not by_id[b][i]["passed"]]
-        imp = [(by_id[a][i], by_id[b][i]) for i in by_id[a] if not by_id[a][i]["passed"] and by_id[b][i]["passed"]]
+        both = [i for i in by_id[a] if not by_id[a][i].get("infra_error") and not by_id[b][i].get("infra_error")]
+        reg = [(by_id[a][i], by_id[b][i]) for i in both if by_id[a][i]["passed"] and not by_id[b][i]["passed"]]
+        imp = [(by_id[a][i], by_id[b][i]) for i in both if not by_id[a][i]["passed"] and by_id[b][i]["passed"]]
         out += ["", f"COMPARISON  {a}  ->  {b}", f"  worse: {len(reg)}   better: {len(imp)}   "
-                f"same: {len(by_id[a]) - len(reg) - len(imp)}"]
+                f"same: {len(both) - len(reg) - len(imp)}   (compared on {len(both)} scenarios that ran in both)"]
         for ra, rb in reg:
             out.append(f"  WORSE  {rb['id']} {rb['title']}")
             out.append(f"         failed: {', '.join(failed_checks(rb))}; expected {rb['expected']}, got {rb['got']}"
                        + (f"; safety net rescued {rb['guard_events']} reply" if rb["guard_events"] else ""))
         for ra, rb in imp:
             out.append(f"  BETTER {rb['id']} {rb['title']}")
-        still = [r for r in results[b] if not r["passed"] and by_id[a][r["id"]]["passed"] is False]
+        still = [r for r in results[b] if r["id"] in both and not r["passed"] and not by_id[a][r["id"]]["passed"]]
         for r in still:
             out.append(f"  STILL FAILING in both: {r['id']} {r['title']} ({', '.join(failed_checks(r))})")
     return "\n".join(out)
@@ -151,7 +192,9 @@ def main():
     for i, v in enumerate(versions, 1):
         print(f"\n== 2/3 conversations: {v} ({len(scenarios)} scenarios; {get_version(v).description}) ==")
         results[v] = run_version(v, scenarios, args.workers)
-        print(f"   {sum(r['passed'] for r in results[v])}/{len(scenarios)} passed")
+        ran = [r for r in results[v] if not r.get("infra_error")]
+        print(f"   {sum(r['passed'] for r in ran)}/{len(ran)} passed"
+              + (f" ({len(results[v]) - len(ran)} could not run)" if len(ran) < len(results[v]) else ""))
 
     print("\n== 3/3 results ==\n")
     text = report(results)

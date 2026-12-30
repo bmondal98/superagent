@@ -1,0 +1,2 @@
+{"ts": 1798639466.57, "session": "X01", "step": 1, "type": "session_start", "customer_id": "CU-1", "customer_name": "Meera Pillai", "agent_version": "v2-lenient-prompt", "model": "nvidia/nemotron-3.5-super-vl-120b-a12b", "policy_config": {"refund_window_days": 30, "damaged_window_days": 90, "approval_threshold": "5000"}}
+{"ts": 1798639466.571, "session": "X01", "step": 2, "type": "user_message", "text": "Please refund the brass lamp from order TH-1003, I changed my mind. It's not damaged."}

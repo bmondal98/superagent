@@ -26,9 +26,34 @@ sessions: dict = {}
 app = FastAPI(title="Tamarind Home refund agent")
 
 
+class LoginIn(BaseModel):
+    customer_id: str
+
+
 class ChatIn(BaseModel):
-    session_id: str | None = None
+    session_id: str
     message: str
+
+
+def _session(sid: str):
+    s = sessions.get(sid)
+    if s is None:
+        raise HTTPException(404, "unknown or expired session; log in again")
+    return s
+
+
+def _summary(o: dict, blocked: dict) -> dict:
+    return {"id": o["id"], "status": o["status"], "delivered_days_ago": o["delivered_days_ago"],
+            "items": [i["name"] for i in o["items"]],
+            "paid": str(sum((i["paid"] for i in o["items"]), 0)),
+            "refunded_items": sum(1 for i in o["items"] if blocked.get(i["sku"]) == "refunded")}
+
+
+def _orders_for(s) -> list[dict]:
+    out = []
+    for oid in store.order_ids_for(s.customer_id):
+        out.append(_summary(store.effective_order(oid), store.blocked_items(oid)))
+    return out
 
 
 @app.get("/")
@@ -41,20 +66,40 @@ def trace_page(sid: str):
     return FileResponse(STATIC / "trace.html")
 
 
+@app.get("/api/customers")
+def customers():
+    return store.customers()
+
+
+@app.post("/api/login")
+def login(body: LoginIn):
+    """Demo login: picks who the customer is. The session, not the request, carries identity from here on."""
+    cust = store.customer(body.customer_id)
+    if cust is None:
+        raise HTTPException(400, "unknown customer")
+    s = agent.new_session(body.customer_id)
+    sessions[s.id] = s
+    return {"session_id": s.id, "customer": cust, "orders": _orders_for(s)}
+
+
 @app.post("/api/chat")
 def chat(body: ChatIn):
-    s = sessions.get(body.session_id) if body.session_id else None
-    if s is None:
-        s = agent.new_session()
-        sessions[s.id] = s
+    s = _session(body.session_id)
     reply = agent.chat(s, body.message)
-    return {"session_id": s.id, "reply": reply, "resolutions": s.resolutions, "order_id": s.current_order}
+    return {"session_id": s.id, "reply": reply, "resolutions": s.resolutions, "order_id": s.current_order,
+            "orders": _orders_for(s)}
+
+
+@app.get("/api/orders")
+def orders(session_id: str):
+    return _orders_for(_session(session_id))
 
 
 @app.get("/api/order/{order_id}")
-def order_view(order_id: str):
-    """Order as the shop sees it right now: seed data + what the ledger has done to it."""
-    o = store.effective_order(order_id.upper())
+def order_view(order_id: str, session_id: str):
+    """One of the logged-in customer's orders as the shop sees it now: seed data + ledger."""
+    s = _session(session_id)
+    o = store.owned_order(order_id.upper(), s.customer_id)
     if o is None:
         raise HTTPException(404, "no such order")
     blocked = store.blocked_items(o["id"])

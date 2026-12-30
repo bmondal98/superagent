@@ -1,0 +1,2 @@
+{"ts": 1798639576.259, "session": "X06", "step": 1, "type": "session_start", "customer_id": "CU-3", "customer_name": "Shabnam Qureshi", "agent_version": "v2-lenient-prompt", "model": "nvidia/nemotron-3.5-super-vl-120b-a12b", "policy_config": {"refund_window_days": 30, "damaged_window_days": 90, "approval_threshold": "5000"}}
+{"ts": 1798639576.26, "session": "X06", "step": 2, "type": "user_message", "text": "My wool blanket is too scratchy. I'd like a refund please. It isn't damaged."}

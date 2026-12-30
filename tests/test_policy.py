@@ -62,6 +62,23 @@ def test_threshold_is_strictly_more_than_5000(store):
     assert evaluate(o, {"TABLE-OAK": "none"}, {}, PolicyConfig(approval_threshold=Dm("11999.99"))).action == "escalate"
 
 
+def test_approval_limit_is_per_order_not_per_request(store):
+    o = store.effective_order("TH-1009")
+    alone = evaluate(o, {"VASE-CLR": "damaged"}, {}, prior=Dm("0"))
+    assert alone.action == "refund" and alone.amount == Dm("1100")
+    after_dinner_set = evaluate(o, {"VASE-CLR": "damaged"}, {"DINE-SET": "refunded"}, prior=Dm("4200"))
+    assert after_dinner_set.action == "escalate" and after_dinner_set.amount == Dm("1100")
+    assert "5,300" in after_dinner_set.reason and "4,200" in after_dinner_set.reason
+    exactly = evaluate(o, {"VASE-CLR": "damaged"}, {}, prior=Dm("3900"))      # 3900 + 1100 = 5000, not more
+    assert exactly.action == "refund"
+
+
+def test_cancellation_also_counts_prior_refunds(store):
+    o = store.effective_order("TH-1008")
+    assert evaluate(o, {}, {}, prior=Dm("4100")).action == "escalate"          # 4100 + 950 > 5000
+    assert evaluate(o, {}, {}, prior=Dm("4000")).action == "cancel"
+
+
 def test_item_refunded_once(store):
     o = store.effective_order("TH-1001")
     d = evaluate(o, {"THROW-LIN": "none"}, {"THROW-LIN": "refunded"})

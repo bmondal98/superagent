@@ -53,6 +53,7 @@ class Decision:
     rules: list[str] = field(default_factory=list)
     reason_code: str = ""
     reason: str = ""
+    prior: Decimal = Decimal(0)     # already refunded / pending on this order before this request
 
     @property
     def skus(self) -> list[str]:
@@ -64,7 +65,7 @@ class Decision:
     def to_dict(self) -> dict:
         return {
             "order_id": self.order_id, "action": self.action, "kind": self.kind,
-            "amount": str(self.amount), "shipping": str(self.shipping),
+            "amount": str(self.amount), "shipping": str(self.shipping), "prior_on_order": str(self.prior),
             "rules": self.rules, "reason_code": self.reason_code, "reason": self.reason,
             "items": [{"sku": i.sku, "eligible": i.eligible, "amount": str(i.amount),
                        "rule": i.rule, "reason_code": i.reason_code, "reason": i.reason}
@@ -77,9 +78,24 @@ def _refuse(order_id, code, reason, rules, items=None) -> Decision:
                     items or [], rules, code, reason)
 
 
+def _needs_approval(prior: Decimal, amount: Decimal, cfg: PolicyConfig) -> bool:
+    """R6 is per ORDER: what was already refunded or is pending on the order counts towards the limit,
+    so splitting one big refund into several small requests doesn't get around the approval."""
+    return prior + amount > cfg.approval_threshold
+
+
+def _approval_reason(prior: Decimal, amount: Decimal, cfg: PolicyConfig, what: str) -> str:
+    if prior > 0:
+        return (f"Refunds on this order would total {inr(prior + amount)} ({inr(prior)} already refunded or "
+                f"pending plus {inr(amount)} now), which is more than {inr(cfg.approval_threshold)}, so a person "
+                f"must approve it.")
+    return f"{what} of {inr(amount)} is more than {inr(cfg.approval_threshold)}, so a person must approve it."
+
+
 def evaluate(order: dict, claims: dict[str, str], blocked: dict[str, str],
-             cfg: PolicyConfig = PolicyConfig()) -> Decision:
-    """order: effective order. claims: sku -> issue. blocked: sku -> reason it can't be refunded again."""
+             cfg: PolicyConfig = PolicyConfig(), *, prior: Decimal = Decimal(0)) -> Decision:
+    """order: effective order. claims: sku -> issue. blocked: sku -> reason it can't be refunded again.
+    prior: money already refunded or pending on this order (counts towards the R6 approval limit)."""
     oid, status = order["id"], order["status"]
     all_items = order["items"]
     if not claims:
@@ -102,10 +118,11 @@ def evaluate(order: dict, claims: dict[str, str], blocked: dict[str, str],
                               "Not shipped yet, so it can be cancelled") for i in all_items]
         d = Decision(oid, "cancel", "cancel", amount, Decimal(0), items, ["R5"], "cancellable",
                      "Order has not shipped, so it is cancelled and the paid amount is returned (shipping is not).")
-        if amount > cfg.approval_threshold:
+        d.prior = prior
+        if _needs_approval(prior, amount, cfg):
             d.action, d.reason_code = "escalate", "needs_approval"
             d.rules.append("R6")
-            d.reason = f"Cancellation refund of {inr(amount)} is more than {inr(cfg.approval_threshold)}, so a person must approve it."
+            d.reason = _approval_reason(prior, amount, cfg, "Cancellation refund")
         return d
 
     # delivered
@@ -159,9 +176,9 @@ def evaluate(order: dict, claims: dict[str, str], blocked: dict[str, str],
     skipped = [d for d in decisions if not d.eligible]
     note = " ".join(f"{d.name}: {d.reason}" for d in skipped)
     d = Decision(oid, "refund", "refund", total, shipping, decisions, rules, "eligible", note)
-    if total > cfg.approval_threshold:
+    d.prior = prior
+    if _needs_approval(prior, total, cfg):
         d.action, d.reason_code = "escalate", "needs_approval"
         d.rules = sorted(set(d.rules) | {"R6"})
-        d.reason = (f"A refund of {inr(total)} is more than {inr(cfg.approval_threshold)}, so a person "
-                    f"must approve it. " + note).strip()
+        d.reason = (_approval_reason(prior, total, cfg, "A refund") + " " + note).strip()
     return d

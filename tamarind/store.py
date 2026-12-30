@@ -21,9 +21,11 @@ CREATE TABLE IF NOT EXISTS operations(
   status TEXT, attempts INTEGER DEFAULT 0, provider_ref TEXT, detail TEXT, created REAL, updated REAL);
 CREATE TABLE IF NOT EXISTS item_claims(
   order_id TEXT, sku TEXT, op_key TEXT, PRIMARY KEY(order_id, sku));
+CREATE TABLE IF NOT EXISTS claims(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, order_id TEXT, sku TEXT, issue TEXT, session_id TEXT, created REAL);
 CREATE TABLE IF NOT EXISTS resolutions(
   id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, order_id TEXT, kind TEXT,
-  amount_paise INTEGER, reason_code TEXT, op_key TEXT, created REAL);
+  amount_paise INTEGER, reason_code TEXT, op_key TEXT, created REAL, customer_id TEXT);
 """
 # operation statuses: initiated | succeeded | failed | unknown | pending_approval
 
@@ -43,6 +45,7 @@ class Store:
             raw = json.load(f, parse_float=Decimal)  # 4999.50 stays exact
         self.shop = raw["shop"]
         self._orders = {o["id"]: o for o in raw["orders"]}
+        self._customers = {c["id"]: c for c in raw["customers"]}
         if db_path != ":memory:":
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(str(db_path), check_same_thread=False)
@@ -50,10 +53,31 @@ class Store:
         self.lock = threading.RLock()
         with self.lock, self.db:
             self.db.executescript(SCHEMA)
+            cols = [r["name"] for r in self.db.execute("PRAGMA table_info(resolutions)")]
+            if "customer_id" not in cols:   # ledger created before customers were added
+                self.db.execute("ALTER TABLE resolutions ADD COLUMN customer_id TEXT")
+
+    # ---- customers ----------------------------------------------------------
+    def customers(self) -> list[dict]:
+        return [{"id": c["id"], "name": c["name"]} for c in self._customers.values()]
+
+    def customer(self, customer_id: str) -> dict | None:
+        return self._customers.get(customer_id)
 
     # ---- orders -------------------------------------------------------------
     def order_ids(self):
         return list(self._orders)
+
+    def order_ids_for(self, customer_id: str) -> list[str]:
+        return [o["id"] for o in self._orders.values() if o["customer_id"] == customer_id]
+
+    def owned_order(self, order_id: str, customer_id: str) -> dict | None:
+        """The order as the shop sees it now, or None if it doesn't exist OR belongs to someone else.
+        Callers must not distinguish those two cases to the customer."""
+        o = self._orders.get(order_id)
+        if o is None or o["customer_id"] != customer_id:
+            return None
+        return self.effective_order(order_id)
 
     def seed_order(self, order_id: str) -> dict | None:
         return self._orders.get(order_id)
@@ -138,12 +162,38 @@ class Store:
         with self.lock:
             return [dict(r) for r in self.db.execute(q + " ORDER BY created", args).fetchall()]
 
+    # ---- order totals and claim history ---------------------------------------
+    def committed_amount(self, order_id: str) -> Decimal:
+        """Money already refunded, in progress or waiting for approval on this order (seed + ledger)."""
+        o = self._orders.get(order_id)
+        total = sum((Decimal(str(r["amount"])) for r in o["refunds"]), Decimal(0)) if o else Decimal(0)
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT amount_paise FROM operations WHERE order_id=? AND "
+                "status IN ('succeeded','initiated','unknown','pending_approval')", (order_id,)).fetchall()
+        return total + sum((Decimal(r["amount_paise"]) / 100 for r in rows), Decimal(0))
+
+    def record_claims(self, order_id: str, claims: dict[str, str], session_id: str):
+        with self.lock, self.db:
+            self.db.executemany(
+                "INSERT INTO claims(order_id,sku,issue,session_id,created) VALUES(?,?,?,?,?)",
+                [(order_id, sku, issue, session_id, time.time()) for sku, issue in claims.items()])
+
+    def earlier_claims(self, order_id: str, sku: str) -> set[str]:
+        """What the customer has previously said about this item (any conversation)."""
+        with self.lock:
+            rows = self.db.execute("SELECT DISTINCT issue FROM claims WHERE order_id=? AND sku=?",
+                                   (order_id, sku)).fetchall()
+        return {r["issue"] for r in rows}
+
     # ---- resolutions --------------------------------------------------------
-    def record_resolution(self, session_id, order_id, kind, amount_paise=0, reason_code="", op_key=None):
+    def record_resolution(self, session_id, order_id, kind, amount_paise=0, reason_code="", op_key=None,
+                          customer_id=None):
         with self.lock, self.db:
             self.db.execute(
-                "INSERT INTO resolutions(session_id,order_id,kind,amount_paise,reason_code,op_key,created) "
-                "VALUES(?,?,?,?,?,?,?)", (session_id, order_id, kind, amount_paise, reason_code, op_key, time.time()))
+                "INSERT INTO resolutions(session_id,order_id,kind,amount_paise,reason_code,op_key,created,customer_id) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (session_id, order_id, kind, amount_paise, reason_code, op_key, time.time(), customer_id))
 
     def resolutions(self, session_id=None):
         with self.lock:
@@ -152,5 +202,5 @@ class Store:
 
     def reset(self):
         with self.lock, self.db:
-            for t in ("operations", "item_claims", "resolutions"):
+            for t in ("operations", "item_claims", "resolutions", "claims"):
                 self.db.execute(f"DELETE FROM {t}")
