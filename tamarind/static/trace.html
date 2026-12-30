@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Conversation trace</title>
+<style>
+  body{font:14px/1.45 system-ui,sans-serif;margin:0;background:#f6f5f2;color:#222}
+  main{max-width:900px;margin:0 auto;padding:16px}
+  .e{background:#fff;border:1px solid #ddd;border-left-width:5px;border-radius:6px;margin:8px 0;padding:8px 12px}
+  .e h3{margin:0 0 4px;font-size:13px;text-transform:uppercase;letter-spacing:.04em}
+  .user_message{border-left-color:#2f6fbf}.assistant_message{border-left-color:#777}
+  .policy_decision{border-left-color:#2f6f4f}.payment_attempt,.ledger,.reconciled{border-left-color:#b8860b}
+  .guard_triggered{border-left-color:#c0392b}.resolution{border-left-color:#2f6f4f;background:#eef7f1}
+  pre{margin:4px 0 0;white-space:pre-wrap;word-break:break-word;font-size:12.5px}
+  .why{color:#555;font-size:12.5px}
+</style></head><body><main>
+<h1>What the agent decided, and why</h1><p class="why">Every step of this conversation: what was said, what the model asked for, which rules the code applied to which facts, what money did.</p>
+<div id="t">loading…</div>
+<script>
+const sid=location.pathname.split('/').pop();
+const J=o=>JSON.stringify(o,null,1);
+function body(e){
+  if(e.type==='policy_decision'){const d=e.decision;
+    return 'DECISION: '+d.action.toUpperCase()+' '+d.amount+' (shipping '+d.shipping+')\nrules applied: '+d.rules.join(', ')+'\nreason: '+d.reason_code+' — '+d.reason+
+    '\n\nitems:\n'+d.items.map(i=>'  '+i.sku+': '+(i.eligible?'eligible '+i.amount:'NOT eligible')+' ['+i.rule+'] '+i.reason).join('\n')+
+    '\n\nbased on: '+J(e.based_on)}
+  if(e.type==='user_message'||e.type==='assistant_message')return e.text;
+  const {ts,session,step,type,...rest}=e;return J(rest)}
+fetch('/api/trace/'+sid).then(r=>r.ok?r.json():Promise.reject(r.status)).then(ev=>{
+  document.getElementById('t').innerHTML='';
+  ev.forEach(e=>{const d=document.createElement('div');d.className='e '+e.type;
+    const h=document.createElement('h3');h.textContent='#'+e.step+' '+e.type.replace(/_/g,' ');
+    const p=document.createElement('pre');p.textContent=body(e);d.append(h,p);document.getElementById('t').appendChild(d)})
+}).catch(x=>document.getElementById('t').textContent='No trace found ('+x+')');
+</script></main></body></html>
