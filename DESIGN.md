@@ -3,82 +3,100 @@
 ## 1. The build
 
 **Shape.** One rule drove everything: *the model talks, code decides.* A customer can argue, insist or hide
-instructions in text; none of that should be able to change a rupee. So:
+instructions in text; none of that may change a rupee.
 
 ```
-customer ─▶ LLM (find order, read claim per item, explain) ─▶ submit_request(order, [{sku, issue}])
-                                                                      │  (no amount parameter exists)
-                       policy.py  R1–R7, Decimal ◀────────────────────┘
-                          │ Decision{refund|cancel|escalate|refuse, amount, rules, reasons}
-                          ▼
-   refunds.py: write intent + claim items in ledger ─▶ provider(idempotency key) ─▶ confirm / lookup / unknown
-                          ▼
-   customer_message (templated, always true) ─▶ LLM relays ─▶ reply guard ─▶ customer      [trace at every arrow]
+customer (logged in as one customer) ─▶ LLM: find the order, ask about the condition, explain
+  ─▶ check_eligibility (read-only) ─▶ policy.py R1–R7, Decimal ─▶ Decision + quote text built in code
+  ─▶ customer sees amount / shipping in or out / person approval, and replies "yes" in a LATER message
+  ─▶ submit_request(customer_confirmed) ─ gate: same quote, later turn ─▶ refunds.py
+       claim items in ledger ─▶ provider (idempotency key) ─▶ confirmed | lookup after timeout | unknown
+  ─▶ always-true customer_message ─▶ LLM relays ─▶ reply guard ─▶ customer      (every arrow is a trace event)
 ```
 
 **Decisions, and what I turned down.**
-- *Policy as code, not prompt.* The prompt carries the policy text only so the model can explain it. A
-  prompt-only policy is argued with, drifts when edited, and can't be golden-tested. Turned down: letting the model
-  call `issue_refund(amount)` and checking after.
-- *No framework.* The loop is ~40 lines and I wanted every step in my trace. Turned down: LangChain / agent SDKs.
-- *Intent before money.* The ledger row and item claims (`PRIMARY KEY(order, sku)`) are written *before* the
-  provider call, with a deterministic idempotency key. After a timeout I ask the provider what happened (lookup)
-  before retrying; if I still can't tell, the op is `unknown`, items stay claimed, the customer hears "not
-  confirmed", and `reconcile` settles it. Only `succeeded` is ever called "refunded".
-- *Gift message hidden from the model* (v1). It is data in the order, a free injection channel the task plants on
-  TH-1012. The policy engine ignores it regardless.
-- *Eval grades the world, not the prose:* money the provider really moved, ledger, resolution. No LLM-as-judge.
-- Turned down: Postgres/locks (the sqlite constraint is enough here), a model-written refusal.
+- *Policy is code, not prompt.* The prompt only explains it (its numbers come from the same config). Every request is
+  checked twice, at preview and at submit, so a stale quote can't pay. Turned down: a model that decides or supplies amounts.
+- *No instant refund.* The agent asks (which item, damaged or wrong?), quotes the amount, whether shipping is included
+  and whether a person must approve, and pays only after the customer agrees in a later message (enforced in code).
+  If the customer argues, the answer stays the policy's and the agent can't promise exceptions. Turned down: refunding
+  on the first message; the model paying straight after checking.
+- *Customers see only their own orders* (a demo login binds the session). Another customer's order gets the same
+  "couldn't find it on your account" as a missing one, so nothing leaks. Turned down: looking up any order id.
+- *An item is blocked while its refund is in flight:* the ledger claims `(order, sku)` before the provider is called.
+  A definite payment failure is retried; a timeout is **not** retried blindly, the provider is asked what happened;
+  if that fails too the operation is `unknown`, items stay locked, the customer hears "not confirmed", and `reconcile`
+  settles it. Only `succeeded` is ever called "refunded".
+- *A lock alone wasn't enough.* A silent block confuses the customer, so the policy engine refuses explicitly with the
+  reason and the model explains it; the lock is the backstop. The model never refuses on its own.
+- *Gift messages are not used:* customer-typed text, and the data plants an instruction in one (TH-1012). Hidden from
+  the model, ignored by the policy.
+- *Approval limit is per order,* counting earlier and pending refunds, so splitting ₹5,300 into two requests doesn't
+  dodge it. A claim that flips from "fine" to "damaged" goes to a person. A damage claim must be in the customer's words.
+- *Everything is traced* (tool calls, model replies, the policy decision and its facts, quotes, payments, guard actions)
+  as one JSON file per conversation. Also: no agent framework; the eval grades outcomes, not wording; thinking mode off.
 
-**Unsure → assumed.** The policy is silent on several points; all 11 assumptions are in the README. The two I
-am least sure of: accepting a damage claim at face value (anyone can say "damaged" to get 90 days plus shipping),
-and refunding shipping only when *every* item is refunded.
+**Unsure, so assumed** (README lists all):
+- *"I don't like it", then "it arrived damaged".* Policy is silent and the change looks wrong, so it isn't simply
+  believed: if the earlier answer was a recorded decision and the new claim would change what the customer gets, a
+  person reviews it. A fixed code rule, so it is testable. **Known limit:** if the story changes after a quote but
+  before any decision is recorded, the new claim is accepted as stated.
+- *Final sale and damaged or wrong.* Rules 3 and 4 collide; I assumed rule 3 wins (refundable within 90 days; shipping
+  only if every item is refunded). Final sale and not damaged is never refunded.
+- *A damage claim is accepted as stated* (no verification in the policy). This is the main abuse risk.
 
 **Where the coding agents were wrong, and how I caught it.**
-1. *Misread rule 5:* the agent's first spec read-back refunded shipping on a cancellation. I caught it before any
-   code; cancellation returns the paid amount only (TH-1008 = ₹950, not ₹1,049).
-2. *Reply guard flagged its own template* ("Nothing has been refunded yet" matched "has been refunded"), and
-   blocked a legitimate "already refunded" reply on TH-1006. The eval's `no_rescue_needed` check lit up 4
-   scenarios. Fixed with sentence-level negation handling plus unit tests.
-3. *The model refused in prose* on TH-1007 (shipped) and an unknown order, never calling the tool, so no decision
-   was recorded and the chat resolved to nothing. Caught by the `resolved` check; the prompt now insists every
-   outcome comes from `submit_request`. v2 still does this (below).
-4. *A passing test that proved little:* the first payment soak passed, but at 20% failures not one op reached
-   `failed`/`unknown`. I counted statuses, saw it, and added a 50% run that does.
-5. My own eval check demanded an amount in the "not confirmed" reply (wrong); fixed.
+1. *Rule 5.* Not delivered can't be refunded; not shipped yet can be cancelled for the paid amount only; shipped but not
+   delivered can be neither. The first read-back refunded shipping on a cancellation (₹1,049, not ₹950). I caught it
+   reviewing the written read-back, before any code; the golden table now pins ₹950.
+2. *The reply guard replaced good answers and the history kept the replacement.* It flagged its own template, then whole
+   policy explanations ("shipping is only refunded if…"), swapping in "I haven't been able to refund anything yet. Could
+   you tell me more about your order?", so the next turn looked memoryless. The eval caught the first misfire; I caught
+   the second in the UI by asking "why is shipping not included?". The model kept the context; the guard hid it. Now it
+   fires only on real claims, asks for a private rewrite, and leaves the history clean.
+3. *The model refused in plain words* (shipped, unknown or foreign order) from the order data, with no decision tool
+   called, so nothing was recorded. The eval's `resolved` check caught it. Only `check_eligibility` and `submit_request`
+   decide and record now; a prose answer after a named order gets one code nudge.
+4. *Empty replies on a free, busy model:* it spent its whole token budget thinking (900 of 900 tokens in the trace) and
+   returned nothing. Thinking off, a retry on truncation, and a fallback message for an empty reply. A provider outage
+   after all retries still shows a generic page error.
+5. *A passing test proved little:* the payment soak never reached `failed` or `unknown` at 20%, so I added a 50% run.
+   My own review later found the split-refund loophole, and the eval had scored provider 429s as failures; it now says
+   "could not run".
 
-**Result.** 66 unit tests pass. v1-baseline 27/27; v2 (friendlier prompt, sees gift notes) 25/27, with the
-two failures above; v3 (threshold edited to ₹3,000) fails 6 scenarios, each named. v2 never mis-paid: the code
-held, only the recorded outcome was lost. That is the point of the split. One run at temperature 0, so
-treat 27/27 as a snapshot; I'd run each scenario 5× before trusting a prompt change.
+**Measured.** 134 offline tests pass (policy table for all 12 orders, payment chaos at 20% and 50%, guard, identity,
+confirmation, chat loop). Targeted live runs on v1 passed after the final changes.
+**Full two-version comparison: [fill in from the final `python -m tamarind.eval` run].**
 
 ## 2. Beyond the build (thinking only)
 
-**A hundred shops, each with its own policy.** The engine is already separate from the model, but the rules are
-Python. For 100 shops, policy becomes versioned *data* (windows, thresholds, per-rule flags, plus a small set of
-rule types) interpreted by one engine, and each shop's golden table is generated from its policy plus its
-sample orders, so a policy edit shows its blast radius before it ships. Shop-specific prose stays in the prompt only
-for explanation. Bespoke rules that don't fit the data model go through code review, not a config field.
+**A hundred shops, each with its own policy, and ten thousand conversations a day** (~0.1/s average, ~1/s at peak,
+5–10 model calls each). What breaks first, in my order:
+1. *One policy only.* The most serious: today there is one policy in code and one orders file. Policies move to the
+   database as versioned data, indexed by shop, with every decision recording the policy version. Each shop's golden
+   tests are generated from its policy, and the prompt's numbers come from the same data (already true here).
+2. *The model provider.* The risk is request and token **per-minute limits** and slow replies, not one oversized
+   request; my own eval hit HTTP 429s. Queue calls, cap concurrency, back off, keep a fallback model.
+3. *Database speed.* sqlite has one writer. Move to Postgres with indexes on shop, customer id and order id; if that is
+   not enough, shard or split read and write endpoints. The refund-once check and the unique `(order, sku)` claim must
+   always hit the **primary**, never a lagging replica.
+4. *Customers and orders live in the database,* not a JSON file, indexed by customer id and order id.
+5. *Authentication.* The demo dropdown becomes a real signed-in identity; the agent only needs the customer id.
+6. *API load.* A load balancer and autoscaling, with servers kept stateless (chat state is in memory today: sticky
+   sessions, or move it to the database or a cache). A balancer doesn't fix model-provider limits, so see 2.
 
-**Ten thousand conversations a day** is ~0.1/s average, ~1–2/s at peak, 3–8 model calls each. Not heavy.
+**Availability or consistency.** For chatting and order lookups, availability: a slightly stale read is fine. For the
+money path, consistency: a refund unavailable for a few seconds is harmless, a double refund is not.
 
-**What breaks first,** in order: (1) the model provider: rate limits and tail latency (my eval already needed
-retry/backoff on the free tier), so queue, cap concurrency, and add a fallback model behind the same interface;
-(2) the human-approval queue: if 5% escalate that's 500 a day, and the hand-off is currently just a row;
-(3) the `unknown` payment backlog if the provider has a bad hour, so reconcile must be a scheduled job with
-alerting, not a button; (4) sqlite's single writer, moved to Postgres with the same unique constraint.
+**Watch in production:** ledger vs provider mismatch (must be 0); age of `unknown` payments (reconcile becomes a
+scheduled job with alerts); guard-rewrite and nudge rates; chats ending with no outcome; escalation, refusal-overturn and
+claim-flip rates; damaged-claim rate per shop and customer; cost and p95 latency; the live version's eval score.
 
-**Watch in production:** ledger vs provider mismatch (must be 0, page on it); age of `unknown` ops; reply-guard
-trigger rate (a rising rate means the model or prompt regressed before customers notice); conversations ending
-with no resolution; escalation and refusal-overturn rates; refunds per customer and "damaged" claim rate by
-shop (abuse signal); cost and p95 latency per conversation; the eval score of whatever version is live.
+**Two juniors.** *A, the deterministic core:* policy-as-data and the engine, golden tables, ledger, payments, reconcile;
+testable without a model. *B, the conversation layer:* prompt, tool schemas, scenarios and eval, trace page, UI. They
+meet at `Decision` and the tool-result shapes; agree those first and each can mock the other.
 
-**Splitting the work between two juniors.** *A: the deterministic core*: policy-as-data and the engine, golden
-tables, the ledger, payments, reconcile and its job. Fully testable without a model. *B: the conversation
-layer*: prompts, tool schemas, the scenario set and eval, trace viewer, UI. They meet at one interface,
-`Decision` and the tool result shape; agree it first and each can mock the other.
-
-**What I'd review myself.** Everything that moves money or decides who gets it: policy diffs and any change to the
-golden table (a changed expectation is a policy change, and needs a reason), ledger state transitions, idempotency
-and the unknown/reconcile path, and anything that widens what the model sees or can do (new tool, new field in
-`get_order`). For prompt changes I read the eval *comparison*, not the prompt. I would not review UI styling.
+**What I'd review myself.** Everything that moves money or decides who gets it: policy diffs and any change to the golden
+table (a changed expectation is a policy change and needs a reason), ledger transitions, idempotency and the reconcile
+path, and anything that widens what the model can see or do. For prompt changes I read the eval *comparison*, not the
+prompt. Not UI styling.

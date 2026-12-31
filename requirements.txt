@@ -1,5 +1,8 @@
-openai>=1.40
-python-dotenv>=1.0
-fastapi>=0.110
-uvicorn>=0.29
-pytest>=8.0
+# Python 3.10+ (developed and tested on 3.15)
+# Lower bounds are the first versions with the APIs used; the versions below are what the tests ran against.
+openai>=1.40          # tested 3.76   (OpenAI-compatible client for NVIDIA's endpoint, extra_body support)
+python-dotenv>=1.0    # tested 1.2.5  (.env loading)
+fastapi>=0.110        # tested 0.170  (chat server)
+pydantic>=2.0         # tested 2.14   (request models in server.py; also a FastAPI dependency)
+uvicorn>=0.29         # tested 0.58   (runs the server)
+pytest>=8.0           # tested 9.2    (unit tests; python -m tamarind.eval runs them as its first stage)
